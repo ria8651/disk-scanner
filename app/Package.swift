@@ -25,5 +25,6 @@ let package = Package(
                 .linkedLibrary("iconv"),
             ]
         ),
+        .testTarget(name: "DiskScannerTests", dependencies: ["DiskScanner"]),
     ]
 )

@@ -12,6 +12,7 @@ use crate::sys::{iopolicy, mounts};
 
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -199,10 +200,7 @@ struct Shared {
     families: Families,
     clone_of: Mutex<HashMap<NodeId, u64>>,
     stats: Mutex<Stats>,
-    allowed_devs: HashSet<libc::dev_t>,
-    /// Mount points inside the root's own volume group. Their contents are
-    /// already reachable through firmlinks, so entering them double-counts.
-    group_mounts: HashSet<PathBuf>,
+    volume: VolumeScope,
     /// Root entries to list but not enter, by name and `Node::ino`: a refresh
     /// already holds their subtrees, and re-walking them is exactly the cost
     /// it avoids. A same-named folder with another inode is a different
@@ -261,7 +259,7 @@ fn err_state(errno: i32) -> State {
 }
 
 /// Open a directory without following symlinks and without triggering mounts.
-fn open_dir(path: &Path) -> io::Result<libc::c_int> {
+fn open_dir(path: &Path) -> io::Result<OwnedFd> {
     let c = std::ffi::CString::new(path.as_os_str().as_bytes())?;
     let fd = unsafe {
         libc::open(
@@ -272,18 +270,48 @@ fn open_dir(path: &Path) -> io::Result<libc::c_int> {
     if fd < 0 {
         Err(io::Error::last_os_error())
     } else {
-        Ok(fd)
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 }
 
-fn fstat_dev(fd: libc::c_int) -> Option<libc::dev_t> {
+struct VolumeScope {
+    root_dev: libc::dev_t,
+    // Other mounts of the same device (notably Data) are already reachable
+    // through firmlinks. Keep their mount points out of the walk.
+    group_mounts: HashSet<PathBuf>,
+    skipped: Vec<(PathBuf, &'static str)>,
+}
+
+impl VolumeScope {
+    fn new(root: &Path, root_dev: libc::dev_t, table: &[mounts::Mount]) -> Self {
+        let mut scope = Self {
+            root_dev,
+            group_mounts: HashSet::new(),
+            skipped: Vec::new(),
+        };
+        for m in table {
+            if !scope.contains(m.dev) {
+                let reason = m.classify().err().map_or("other volume", |r| r.as_str());
+                scope.skipped.push((m.on.clone(), reason));
+            } else if m.on != root {
+                scope.group_mounts.insert(m.on.clone());
+            }
+        }
+        scope
+    }
+
+    fn contains(&self, dev: libc::dev_t) -> bool {
+        dev == self.root_dev
+    }
+}
+
+fn fstat_dev(fd: libc::c_int) -> io::Result<libc::dev_t> {
     unsafe {
         let mut st: libc::stat = std::mem::zeroed();
-        if libc::fstat(fd, &mut st) == 0 {
-            Some(st.st_dev)
-        } else {
-            None
+        if libc::fstat(fd, &mut st) != 0 {
+            return Err(io::Error::last_os_error());
         }
+        Ok(st.st_dev)
     }
 }
 
@@ -319,10 +347,14 @@ impl Shared {
         };
 
         // Device identity, not path strings, decides whether we may enter.
-        if let Some(dev) = fstat_dev(fd) {
-            if !self.allowed_devs.contains(&dev) {
-                unsafe { libc::close(fd) };
+        match fstat_dev(fd.as_raw_fd()) {
+            Ok(dev) if self.volume.contains(dev) => {}
+            Ok(_) => {
                 self.mark_skipped(task.id, 0);
+                return;
+            }
+            Err(e) => {
+                self.mark_failed(task.id, e.raw_os_error().unwrap_or(0));
                 return;
             }
         }
@@ -333,7 +365,7 @@ impl Shared {
         // figure matches "directories opened".
         local.dirs += 1;
         let mut local_bytes: u64 = 0;
-        let mut bulk = BulkDir::new(fd, self.opts.buf_size);
+        let mut bulk = BulkDir::new(fd.as_raw_fd(), self.opts.buf_size);
 
         loop {
             match bulk.next_entry() {
@@ -379,7 +411,7 @@ impl Shared {
                 }
             }
         }
-        unsafe { libc::close(fd) };
+        drop(fd);
 
         // One lock acquisition per directory; children land contiguously.
         let mut subdirs: Vec<Task> = Vec::new();
@@ -456,7 +488,7 @@ impl Shared {
             let child_path = join(parent, &e.name);
             // A mount point inside our own volume group is reachable through
             // a firmlink elsewhere; entering it would double-count the volume.
-            let is_group_mount = self.group_mounts.contains(&child_path);
+            let is_group_mount = self.volume.group_mounts.contains(&child_path);
             // Dedupe on (volume, inode). Deduping directories is what makes
             // firmlink double-counting impossible: if we never descend a
             // subtree twice, its files cannot be visited twice either.
@@ -630,21 +662,7 @@ pub(crate) fn walk(
         }
     };
 
-    let mut allowed_devs = HashSet::new();
-    let mut group_mounts = HashSet::new();
-    let mut skipped = Vec::new();
-    for m in &table {
-        match m.classify() {
-            Ok(()) => {
-                allowed_devs.insert(m.dev);
-                if m.dev == root_dev && m.on != root {
-                    group_mounts.insert(m.on.clone());
-                }
-            }
-            Err(r) => skipped.push((m.on.clone(), r.as_str())),
-        }
-    }
-    allowed_devs.insert(root_dev);
+    let volume = VolumeScope::new(&root, root_dev, &table);
 
     let (volume_used, volume_total) = mounts::volume_used(&root).unwrap_or((0, 0));
     let root_is_volume_root = table.iter().any(|m| m.on == root);
@@ -667,8 +685,7 @@ pub(crate) fn walk(
         families: Families::new(),
         clone_of: Mutex::new(HashMap::new()),
         stats: Mutex::new(Stats::default()),
-        allowed_devs,
-        group_mounts,
+        volume,
         keep,
         linked: Mutex::new(HashMap::new()),
         opts: opts.clone(),
@@ -721,6 +738,7 @@ pub(crate) fn walk(
     tree.shrink();
 
     let mut stats = sh.stats.into_inner().unwrap();
+    let skipped = sh.volume.skipped;
     stats.skipped_mounts = skipped.len() as u64;
     stats.elapsed = started.elapsed();
 
@@ -831,5 +849,54 @@ impl Stats {
 impl ScanResult {
     pub fn dedupe_note(&self) -> String {
         format!("{} hardlink aliases folded", self.stats.hardlink_aliases)
+    }
+}
+
+#[cfg(test)]
+mod volume_tests {
+    use super::*;
+    use crate::sys::ffi::{MNT_LOCAL, MNT_REMOVABLE};
+
+    fn apfs(path: &str, dev: libc::dev_t) -> mounts::Mount {
+        mounts::Mount {
+            on: path.into(),
+            from: String::new(),
+            fstype: "apfs".into(),
+            flags: MNT_LOCAL,
+            dev,
+            total_bytes: 0,
+            free_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn startup_keeps_firmlinks_but_skips_data_mount_and_other_local_disks() {
+        let data = "/System/Volumes/Data";
+        let other = apfs("/Volumes/Second", 2);
+        assert!(other.classify().is_ok());
+        let table = [apfs("/", 1), apfs(data, 1), other];
+        let scope = VolumeScope::new(Path::new("/"), 1, &table);
+        assert!(scope.contains(1));
+        assert!(!scope.contains(2));
+        assert_eq!(scope.group_mounts, HashSet::from([PathBuf::from(data)]));
+        assert_eq!(scope.skipped, vec![(table[2].on.clone(), "other volume")]);
+    }
+
+    #[test]
+    fn explicitly_selected_external_is_entered_and_not_reported_as_skipped() {
+        let mut external = apfs("/Volumes/External", 2);
+        external.flags |= MNT_REMOVABLE;
+        assert!(external.classify().is_err());
+        let table = [apfs("/", 1), external];
+        let scope = VolumeScope::new(&table[1].on, 2, &table);
+        assert!(scope.contains(2));
+        assert!(!scope.contains(1));
+        assert!(scope.group_mounts.is_empty());
+        assert_eq!(scope.skipped, vec![(table[0].on.clone(), "other volume")]);
+    }
+
+    #[test]
+    fn device_lookup_preserves_errno() {
+        assert_eq!(fstat_dev(-1).unwrap_err().raw_os_error(), Some(libc::EBADF));
     }
 }
