@@ -199,7 +199,7 @@ struct Shared {
     families: Families,
     clone_of: Mutex<HashMap<NodeId, u64>>,
     stats: Mutex<Stats>,
-    allowed_devs: HashSet<libc::dev_t>,
+    root_dev: libc::dev_t,
     /// Mount points inside the root's own volume group. Their contents are
     /// already reachable through firmlinks, so entering them double-counts.
     group_mounts: HashSet<PathBuf>,
@@ -319,12 +319,10 @@ impl Shared {
         };
 
         // Device identity, not path strings, decides whether we may enter.
-        if let Some(dev) = fstat_dev(fd) {
-            if !self.allowed_devs.contains(&dev) {
-                unsafe { libc::close(fd) };
-                self.mark_skipped(task.id, 0);
-                return;
-            }
+        if fstat_dev(fd) != Some(self.root_dev) {
+            unsafe { libc::close(fd) };
+            self.mark_skipped(task.id, 0);
+            return;
         }
 
         let mut children: Vec<Pending> = Vec::new();
@@ -630,21 +628,19 @@ pub(crate) fn walk(
         }
     };
 
-    let mut allowed_devs = HashSet::new();
     let mut group_mounts = HashSet::new();
     let mut skipped = Vec::new();
     for m in &table {
-        match m.classify() {
-            Ok(()) => {
-                allowed_devs.insert(m.dev);
-                if m.dev == root_dev && m.on != root {
-                    group_mounts.insert(m.on.clone());
-                }
+        if m.dev == root_dev {
+            // An explicitly selected external volume is itself a valid root.
+            if m.on != root {
+                group_mounts.insert(m.on.clone());
             }
-            Err(r) => skipped.push((m.on.clone(), r.as_str())),
+        } else {
+            let reason = m.classify().err().map_or("other volume", |r| r.as_str());
+            skipped.push((m.on.clone(), reason));
         }
     }
-    allowed_devs.insert(root_dev);
 
     let (volume_used, volume_total) = mounts::volume_used(&root).unwrap_or((0, 0));
     let root_is_volume_root = table.iter().any(|m| m.on == root);
@@ -667,7 +663,7 @@ pub(crate) fn walk(
         families: Families::new(),
         clone_of: Mutex::new(HashMap::new()),
         stats: Mutex::new(Stats::default()),
-        allowed_devs,
+        root_dev,
         group_mounts,
         keep,
         linked: Mutex::new(HashMap::new()),

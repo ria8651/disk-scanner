@@ -317,7 +317,8 @@ thread scope, so a per-worker call protects nothing.
   test; the obvious further trim is moving the three `shared_*` fields to a
   directory-only side table.
 - macOS only. The `sys` module is the platform boundary; `model.rs` is portable.
-- Externals, network mounts, snapshot mounts, autofs and devfs are not entered.
+- Scans stay on the selected volume. When multiple local volumes are visible,
+  the start page offers a separate button for each, including external drives.
 
 ## Tests
 

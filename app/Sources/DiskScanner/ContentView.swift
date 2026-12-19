@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import DiskScannerFFI
 import SwiftUI
 
@@ -135,6 +136,16 @@ private struct Wordmark: View {
 
 private struct StartPanel: View {
     @Bindable var model: ScanModel
+    @State private var disks: [DiskShortcut] = []
+
+    private var volumeChanges: AnyPublisher<Notification, Never> {
+        let center = NSWorkspace.shared.notificationCenter
+        return Publishers.Merge3(
+            center.publisher(for: NSWorkspace.didMountNotification),
+            center.publisher(for: NSWorkspace.didUnmountNotification),
+            center.publisher(for: NSWorkspace.didRenameVolumeNotification)
+        ).eraseToAnyPublisher()
+    }
 
     private var path: Binding<String> {
         Binding(get: { model.pendingPath }, set: { model.pendingPath = $0 })
@@ -168,30 +179,37 @@ private struct StartPanel: View {
                 }
             }
 
-            HStack(spacing: 8) {
-                ForEach(shortcuts, id: \.path) { s in
-                    Button {
-                        model.pendingPath = s.path
-                        model.start(path: s.path)
-                    } label: {
-                        Label(s.name, systemImage: s.icon)
-                            .font(.caption)
+            ScrollView(.horizontal) {
+                HStack(spacing: 8) {
+                    ForEach(disks, id: \.path) { disk in
+                        shortcut(disk.name, disk.path, disk.icon)
                     }
-                    .buttonStyle(.glass)
-                    .buttonBorderShape(.capsule)
-                    .controlSize(.small)
+                    shortcut("Home", NSHomeDirectory(), "house")
+                    shortcut("Downloads", downloadsPath, "arrow.down.circle")
+                    shortcut("Applications", "/Applications", "square.grid.2x2")
                 }
+                .padding(8)
             }
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            .defaultScrollAnchor(.center, for: .alignment)
+            .fixedSize(horizontal: false, vertical: true)
+            .onAppear { disks = DiskShortcut.mounted() }
+            .onReceive(volumeChanges) { _ in disks = DiskShortcut.mounted() }
         }
     }
 
-    private var shortcuts: [(name: String, path: String, icon: String)] {
-        [
-            ("Whole disk", "/", "internaldrive"),
-            ("Home", NSHomeDirectory(), "house"),
-            ("Downloads", downloadsPath, "arrow.down.circle"),
-            ("Applications", "/Applications", "square.grid.2x2"),
-        ]
+    private func shortcut(_ name: String, _ path: String, _ icon: String) -> some View {
+        Button {
+            model.pendingPath = path
+            model.start(path: path)
+        } label: {
+            Label(name, systemImage: icon)
+                .font(.caption)
+        }
+        .buttonStyle(.glass)
+        .buttonBorderShape(.capsule)
+        .controlSize(.small)
+        .help(path)
     }
 
     /// Asked for rather than assembled by hand: the folder is relocatable, so
