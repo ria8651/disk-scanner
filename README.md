@@ -317,7 +317,7 @@ thread scope, so a per-worker call protects nothing.
   test; the obvious further trim is moving the three `shared_*` fields to a
   directory-only side table.
 - macOS only. The `sys` module is the platform boundary; `model.rs` is portable.
-- Scans stay on the selected volume. When multiple local volumes are visible,
+- Scans stay on the selected volume. When multiple local APFS volumes are visible,
   the start page offers a separate button for each, including external drives.
 
 ## Tests
@@ -325,3 +325,6 @@ thread scope, so a per-worker call protects nothing.
 `cargo test` builds **real** clones with `clonefile(2)`, real hard links and
 real sparse files on the actual filesystem, then asserts what the scanner
 reports. Nothing about CoW accounting is checked against a mock.
+
+After building the Rust library with `cargo build --release --lib`, run
+`swift test --package-path app` to check shortcut filtering, labels and ordering.
